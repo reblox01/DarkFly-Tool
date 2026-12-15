@@ -4,11 +4,14 @@
 This is the upstream liveness check behind
 ``.github/workflows/upstream-check.yml``: for each tool in
 ``catalog.json`` it issues a HEAD request to the homepage and the
-source URL (falling back to GET on 405/501, since some hosts refuse
-HEAD), with a 10 second timeout, one URL at a time. It prints a
-per-tool report plus a summary count and exits non-zero when any URL
-fails, so a dead upstream or a renamed repository shows up as a CI
-failure instead of a silent broken catalog entry.
+source URL (falling back to GET when HEAD is refused), with a 10
+second timeout, one URL at a time. It prints a per-tool report plus
+a summary count and exits non-zero when any URL fails, so a dead
+upstream or a renamed repository shows up as a CI failure instead
+of a silent broken catalog entry. The one exception is a short
+allowlist of official homepages known to bot-block automated
+requests with 403 while the page itself is alive: those report a
+warning instead of failing the run.
 
 Stdlib only. It never installs or executes anything.
 """
@@ -25,6 +28,15 @@ from pathlib import Path
 TIMEOUT_SECONDS = 10
 USER_AGENT = "DarkFly-Tool upstream check (catalog liveness)"
 
+# Official homepages that intermittently answer automated requests
+# with 403 (bot blocking) while the page is alive in a browser.
+# A 403 from one of these exact URLs is a warning, not a failure.
+# Every other 403 still fails the check. Keep this list short and
+# only add a URL after confirming the page loads for a human.
+KNOWN_BOT_BLOCKED_URLS = frozenset({
+    "https://www.aircrack-ng.org",
+})
+
 
 def check_url(url: str) -> str:
     """Return a one-line verdict for one URL: ok, an HTTP status, or
@@ -38,10 +50,12 @@ def check_url(url: str) -> str:
                                         timeout=TIMEOUT_SECONDS) as resp:
                 return f"ok ({resp.status})"
         except urllib.error.HTTPError as exc:
-            if exc.code in (405, 501, 404) and method == "HEAD":
+            if exc.code in (405, 501, 404, 403) and method == "HEAD":
                 continue  # some hosts refuse HEAD or answer it
-                # with 404 while GET serves the page fine
+                # with 404/403 while GET serves the page fine
                 # (e.g. portswigger.net); retry with GET
+            if exc.code == 403 and url in KNOWN_BOT_BLOCKED_URLS:
+                return "warn (403, known bot block)"
             return f"http {exc.code}"
         except urllib.error.URLError as exc:
             return f"error: {exc.reason}"
@@ -62,6 +76,7 @@ def main(argv: list[str] | None = None) -> int:
 
     checked = 0
     failed = 0
+    warnings = 0
     for tool in data.get("tools", []):
         tool_id = tool.get("id", "?")
         urls = {}
@@ -72,12 +87,15 @@ def main(argv: list[str] | None = None) -> int:
         for label, url in urls.items():
             verdict = check_url(url)
             checked += 1
-            if not verdict.startswith("ok"):
+            if verdict.startswith("warn"):
+                warnings += 1
+            elif not verdict.startswith("ok"):
                 failed += 1
             print(f"{tool_id} {label}: {verdict} ({url})")
 
-    print(f"\nChecked {checked} URL(s): {checked - failed} ok, "
-          f"{failed} failed.")
+    print(f"\nChecked {checked} URL(s): "
+          f"{checked - failed - warnings} ok, "
+          f"{warnings} warning(s), {failed} failed.")
     return 1 if failed else 0
 
 

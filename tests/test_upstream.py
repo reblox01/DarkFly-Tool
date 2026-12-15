@@ -39,6 +39,10 @@ def _fake_urlopen_factory(monkeypatch):
         method = request.get_method()
         if "refuse-head.example" in url and method == "HEAD":
             raise urllib.error.HTTPError(url, 405, "Not Allowed", {}, None)
+        if "head-blocked.example" in url and method == "HEAD":
+            raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+        if "aircrack-ng.org" in url or "forbidden.example" in url:
+            raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
         if "dead.example" in url:
             raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
         return _FakeResponse(200)
@@ -53,6 +57,18 @@ def test_check_url_head_fallback_and_status(monkeypatch):
     # HEAD refused, GET succeeds: still ok.
     assert mod.check_url("https://refuse-head.example/x").startswith("ok")
     assert mod.check_url("https://dead.example/x") == "http 404"
+    # HEAD 403 but GET serves the page: still ok.
+    assert mod.check_url(
+        "https://head-blocked.example/x").startswith("ok")
+
+
+def test_check_url_known_bot_block_is_warning(monkeypatch):
+    mod = _load_script()
+    _fake_urlopen_factory(monkeypatch)
+    # Allowlisted official homepage bot-blocking both HEAD and GET.
+    assert mod.check_url("https://www.aircrack-ng.org").startswith("warn")
+    # Any other 403 still fails.
+    assert mod.check_url("https://forbidden.example/x") == "http 403"
 
 
 def test_main_reports_and_exit_code(monkeypatch, tmp_path: Path, capsys):
@@ -77,3 +93,23 @@ def test_main_reports_and_exit_code(monkeypatch, tmp_path: Path, capsys):
     # Same URL twice in one tool is checked once.
     assert out.count("dead.example") == 1
     assert "1 failed" in out
+
+
+def test_main_warning_does_not_fail(monkeypatch, tmp_path: Path):
+    mod = _load_script()
+    _fake_urlopen_factory(monkeypatch)
+    catalog = {
+        "tools": [
+            {"id": "aircrack-ng",
+             "homepage": "https://www.aircrack-ng.org",
+             "source": "https://ok.example/aircrack-ng"},
+        ]
+    }
+    path = tmp_path / "catalog.json"
+    path.write_text(json.dumps(catalog), encoding="utf-8")
+    with contextlib.redirect_stdout(io.StringIO()) as buf:
+        code = mod.main([str(path)])
+    out = buf.getvalue()
+    assert code == 0
+    assert "aircrack-ng homepage: warn (403, known bot block)" in out
+    assert "1 warning(s), 0 failed" in out
