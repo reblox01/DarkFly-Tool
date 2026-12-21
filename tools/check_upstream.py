@@ -20,12 +20,14 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 
 TIMEOUT_SECONDS = 10
+RETRY_DELAY_SECONDS = 3
 USER_AGENT = "DarkFly-Tool upstream check (catalog liveness)"
 
 # Official homepages that intermittently answer automated requests
@@ -42,6 +44,18 @@ def check_url(url: str) -> str:
     """Return a one-line verdict for one URL: ok, an HTTP status, or
     an error description."""
 
+    # One retry on a network error or timeout: a single slow answer
+    # (exiftool.org, 21 Dec 2026) should not turn the weekly run red
+    # when the page itself is alive. HTTP statuses are not retried.
+    for attempt in (1, 2):
+        verdict = _check_url_once(url)
+        if not verdict.startswith("error:") or attempt == 2:
+            return verdict
+        time.sleep(RETRY_DELAY_SECONDS)
+    return "error: no verdict"  # pragma: no cover - defensive
+
+
+def _check_url_once(url: str) -> str:
     for method in ("HEAD", "GET"):
         request = urllib.request.Request(
             url, method=method, headers={"User-Agent": USER_AGENT})
