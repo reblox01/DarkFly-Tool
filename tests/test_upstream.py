@@ -71,6 +71,54 @@ def test_check_url_known_bot_block_is_warning(monkeypatch):
     assert mod.check_url("https://forbidden.example/x") == "http 403"
 
 
+def test_check_url_retries_once_on_timeout(monkeypatch):
+    mod = _load_script()
+    monkeypatch.setattr(mod, "RETRY_DELAY_SECONDS", 0)
+    calls = []
+
+    def flaky_urlopen(request, timeout=None):
+        calls.append(request.full_url)
+        if len(calls) == 1:
+            raise TimeoutError("timed out")
+        return _FakeResponse(200)
+
+    monkeypatch.setattr("urllib.request.urlopen", flaky_urlopen)
+    # One slow answer must not fail the run when the page is alive.
+    assert mod.check_url("https://slow.example/x").startswith("ok")
+    assert len(calls) == 2
+
+
+def test_check_url_persistent_error_still_fails(monkeypatch):
+    mod = _load_script()
+    monkeypatch.setattr(mod, "RETRY_DELAY_SECONDS", 0)
+    calls = []
+
+    def dead_urlopen(request, timeout=None):
+        calls.append(request.full_url)
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr("urllib.request.urlopen", dead_urlopen)
+    assert mod.check_url("https://down.example/x").startswith("error:")
+    # Exactly one retry, not a loop.
+    assert len(calls) == 2
+
+
+def test_check_url_http_status_not_retried(monkeypatch):
+    mod = _load_script()
+    monkeypatch.setattr(mod, "RETRY_DELAY_SECONDS", 0)
+    calls = []
+
+    def not_found_urlopen(request, timeout=None):
+        calls.append(request.full_url)
+        raise urllib.error.HTTPError(
+            request.full_url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr("urllib.request.urlopen", not_found_urlopen)
+    assert mod.check_url("https://gone.example/x") == "http 404"
+    # HEAD 404 falls back to GET once; the 404 itself is not retried.
+    assert len(calls) == 2
+
+
 def test_main_reports_and_exit_code(monkeypatch, tmp_path: Path, capsys):
     mod = _load_script()
     _fake_urlopen_factory(monkeypatch)
